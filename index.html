@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>กล้วยไม้ 💜</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;cursor:pointer}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
+  #hint{position:fixed;bottom:3%;width:100%;text-align:center;color:rgba(255,255,255,.55);font:14px sans-serif;transition:opacity 1.5s;pointer-events:none}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="hint">ลากเพื่อหมุนดูรอบ 360° • แตะสองครั้งเพื่อวาดใหม่</div>
+<script>
+/* ============================================================
+   กล้วยไม้ฟาแลนน็อปซิส 3D แบบจุด+เส้น  (วาดไล่จากล่างขึ้นบน)
+   - ลาก = หมุน 360°   - แตะสองครั้ง = วาดใหม่   - Spacebar = หยุด/เล่นต่อ
+   ============================================================ */
+const SWEEP = 20;   // วินาทีที่ใช้วาดทั้งต้น (เพิ่ม = ช้าลง)
+
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false });
+
+let _s = 20261202;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const LIGHT = norm([-0.35, 0.55, 0.78]);
+const DENS = 0.8;   // ความหนาแน่นของจุด (ลดลงถ้าเครื่องกระตุก)
+
+// แต่ละจุด: ตำแหน่ง(3) สี(3) เวกเตอร์ขน(3) seed ปลายขน ลำดับการวาด(ord)
+const PTS = [], HAIR = [], CONN = [], surf = [];
+let ORD = 0;
+function put(arr, p, c, v, seed, flag, ord) {
+  arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag, ord === undefined ? ORD : ord);
+}
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z); if (Math.hypot(...X) < 1e-3) X = [1, 0, 0]; X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+// พื้นผิวกลีบ (u = จากโคนไปปลาย, v = จากขอบซ้ายไปขวา)
+function petalSurface(o) {
+  const N = 140, R = new Float32Array(N + 1), Zt = new Float32Array(N + 1), PH = new Float32Array(N + 1);
+  let r = (o.r0 !== undefined ? o.r0 : 0.03) * o.L, z = 0;
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, ph = o.phi0 + o.a1 * u + o.a2 * u * u * u;
+    R[i] = r; Zt[i] = z; PH[i] = ph;
+    r += Math.sin(ph) * o.L / N; z += Math.cos(ph) * o.L / N;
+  }
+  const ca = Math.cos(o.az), sa = Math.sin(o.az), wu = o.wu || 0.78, wp = o.wp || 0.72, dz = o.dz || 0;
+  const claw = o.claw || 0;
+  const width = u => o.W * Math.pow(Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), wu)), wp) * (claw ? 0.22 + 0.78 * smooth(0, claw, u) : 1);
+  function pos(u, v) {
+    const uc = clamp(u, 0, 1), f = uc * N, i = Math.min(N - 1, f | 0), t = f - i;
+    const rr = R[i] + (R[i + 1] - R[i]) * t, zz = Zt[i] + (Zt[i + 1] - Zt[i]) * t, ph = PH[i] + (PH[i + 1] - PH[i]) * t;
+    const w = width(uc), nr = -Math.cos(ph), nz = Math.sin(ph);
+    const tw = o.tw * uc, ct = Math.cos(tw), st = Math.sin(tw);
+    const off = w * (-o.k * v * v
+      + o.ruf * Math.sin(uc * o.fr + o.ph + v * 1.3) * v * v * smooth(0.15, 0.6, uc)
+      - 0.06 * Math.exp(-(v * v) / 0.02));
+    const sv = v * w, sideAmt = sv * ct - off * st, nAmt = sv * st + off * ct;
+    const rad = rr + nr * nAmt, zloc = zz + nz * nAmt, tang = sideAmt + o.bend * uc * uc * o.L;
+    return [ca * rad - sa * tang, sa * rad + ca * tang, zloc + dz];
+  }
+  function inner(u) { const i = Math.round(clamp(u, 0, 1) * N), ph = PH[i]; return [-Math.cos(ph) * ca, -Math.cos(ph) * sa, Math.sin(ph)]; }
+  return { pos, width, inner };
+}
+
+function addPart(fr, o, colFn, nPts, nHair, hairCol, span = 0.05) {
+  const S = petalSurface(o);
+  nPts = nPts * DENS | 0; nHair = nHair * 0.3 | 0;
+  for (let i = 0; i < nPts; i++) {
+    const u = Math.pow(rand(), 0.85), v = rnd(-1, 1), e = 0.004;
+    const P = S.pos(u, v), Pu = S.pos(u + e, v), Pv = S.pos(u, v + e);
+    let nl = norm(cross(sub(Pu, P), sub(Pv, P)));
+    if (dot(nl, S.inner(u)) < 0) nl = nl.map(x => -x);
+    let n = fr.dir(nl); const front = n[2] > 0; if (!front) n = n.map(x => -x);
+    let c = colFn(u, v, front);
+    let sh = (0.52 + 0.58 * Math.max(0, dot(n, LIGHT))) * (0.8 + 0.2 * smooth(0, 0.25, u)) * (0.95 + 0.09 * rand());
+    if (rand() < 0.008) sh *= 1.2;                       // เม็ดประกาย
+    const W = fr.pt(P);
+    put(PTS, W, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0, ORD + span * u);
+    if (i % 14 === 0) surf.push(W);
+  }
+  for (let i = 0; i < nHair; i++) {                       // ขนฟุ้งที่ขอบกลีบ
+    const u = 0.06 + 0.94 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1;
+    const P = S.pos(u, v), Q = S.pos(Math.min(1.02, u + 0.03 * rnd(-1, 2)), v * 1.3);
+    let d = norm(sub(Q, P));
+    d = norm([d[0] + rnd(-.45, .45), d[1] + rnd(-.45, .45), d[2] + rnd(-.45, .45)]);
+    const len = o.L * rnd(0.008, 0.028);
+    const W = fr.pt(P), V = fr.dir(d).map(x => x * len), seed = rand(), od = ORD + span * u;
+    put(HAIR, W, hairCol, V, seed, 0, od); put(HAIR, W, [1, 0.97, 0.99], V, seed, 1, od);
+  }
+}
+
+// ---------- สีของกล้วยไม้ ----------
+const PAL = {
+  pink: { base: [0.88, 0.24, 0.62], edge: [0.97, 0.62, 0.85], vein: [0.55, 0.03, 0.36], veinAmt: 0.7, center: [0.99, 0.86, 0.94],
+          lip: [0.58, 0.02, 0.30], lipBase: [1.0, 0.80, 0.22], spot: [0.78, 0.08, 0.18], col: [1, 0.92, 0.96],
+          hair: [0.98, 0.82, 0.93], back: [0.86, 0.52, 0.72] },
+  white: { base: [0.98, 0.97, 0.98], edge: [1, 1, 1], vein: [0.90, 0.80, 0.85], veinAmt: 0.25, center: [0.99, 0.93, 0.86],
+           lip: [0.96, 0.42, 0.40], lipBase: [1.0, 0.84, 0.25], spot: [0.85, 0.18, 0.18], col: [1, 0.98, 0.97],
+           hair: [1, 1, 1], back: [0.90, 0.90, 0.88] },
+  blush: { base: [0.98, 0.72, 0.85], edge: [1, 0.93, 0.97], vein: [0.86, 0.38, 0.62], veinAmt: 0.4, center: [1, 0.96, 0.98],
+           lip: [0.86, 0.22, 0.50], lipBase: [1.0, 0.84, 0.28], spot: [0.82, 0.20, 0.28], col: [1, 0.97, 0.98],
+           hair: [1, 0.95, 0.98], back: [0.92, 0.78, 0.86] },
+};
+const petalCol = (pal, veins) => (u, v, front) => {
+  const av = Math.abs(v);
+  if (!front) return mix3(pal.back, pal.base, 0.3);
+  let c = mix3(pal.center, pal.base, smooth(0.02, 0.32, u));
+  c = mix3(c, pal.edge, Math.max(smooth(0.8, 1, av), smooth(0.9, 1, u)) * 0.45);
+  const vv = v * Math.PI * veins * (1 + 0.25 * u) + 0.35 * Math.sin(u * 5 + v * 2);
+  const vf = Math.pow(Math.abs(Math.cos(vv)), 22) * smooth(0.04, 0.25, u) * (1 - smooth(0.65, 0.95, u));
+  return mix3(c, pal.vein, pal.veinAmt * vf);
+};
+
+// ---------- ดอกกล้วยไม้ 1 ดอก ----------
+function addOrchid(center, axis, L, pal, ord, rot) {
+  const fr = frame(center, axis);
+  ORD = ord;
+  const base = { tw: 0, bend: 0, ruf: 0.03, fr: 10, ph: 0 };
+  // กลีบเลี้ยงบน
+  addPart(fr, { ...base, L: L * 0.95, W: L * 0.24, az: Math.PI / 2 + rot, phi0: 1.64, a1: 0.12, a2: 0.1,
+    tw: rnd(-.2, .2), bend: rnd(-.05, .05), k: 0.1, wu: 1.1, wp: 0.6, claw: 0.15, dz: -0.03 * L, ph: rnd(0, TAU) },
+    petalCol(pal, 3.5), 5500, 260, pal.hair);
+  // กลีบเลี้ยงล่าง 2 กลีบ
+  for (const s of [-1, 1])
+    addPart(fr, { ...base, L: L * 0.92, W: L * 0.23, az: -Math.PI / 2 + s * 0.62 + rot, phi0: 1.66, a1: 0.1, a2: 0.12,
+      tw: rnd(-.2, .2), bend: s * rnd(0, .08), k: 0.1, wu: 1.1, wp: 0.6, dz: -0.03 * L, ph: rnd(0, TAU) },
+      petalCol(pal, 3.5), 4000, 230, pal.hair);
+  // กลีบดอกใหญ่ 2 กลีบ (ซ้าย-ขวา)
+  for (const s of [-1, 1])
+    addPart(fr, { ...base, L: L * 1.0, W: L * 0.5, claw: 0.32, az: (s > 0 ? 0.1 : Math.PI - 0.1) + rot, phi0: 1.56, a1: 0.08, a2: 0.12,
+      tw: rnd(-.15, .15), bend: rnd(-.04, .04), k: 0.08, wu: 1.45, wp: 0.5, ruf: 0.05, fr: 12, ph: rnd(0, TAU) },
+      petalCol(pal, 7.5), 10000, 340, pal.hair);
+  addLip(fr, L, pal, rot);
+}
+
+function addLip(fr, L, pal, rot) {
+  ORD += 0.02;
+  // ปากกลีบ (กลีบกลางที่ยื่นลงมา)
+  const midO = { L: L * 0.42, W: L * 0.17, az: -Math.PI / 2 + rot, phi0: 0.95, a1: 0.6, a2: 0.2, tw: 0, bend: 0,
+    k: -0.25, ruf: 0.04, fr: 12, ph: 0, wu: 1.7, wp: 0.55, dz: 0.05 * L, r0: 0.0 };
+  addPart(fr, midO, (u, v) => {
+    let c = mix3(pal.lipBase, pal.lip, smooth(0.05, 0.38, u));
+    const vf = Math.pow(Math.abs(Math.cos(v * Math.PI * 3)), 10);
+    c = mix3(c, pal.lip.map(x => x * 0.6), 0.45 * vf * smooth(0.3, 0.6, u));
+    if (u < 0.32 && rand() < 0.25) c = mix3(c, pal.spot, 0.85);
+    return c;
+  }, 3000, 100, pal.hair, 0.03);
+  // ติ่งข้างปาก 2 ข้าง (เหลือง ลายแดง)
+  for (const s of [-1, 1])
+    addPart(fr, { L: L * 0.27, W: L * 0.13, az: (s > 0 ? 0.55 : Math.PI - 0.55) + rot, phi0: 0.75, a1: 0.5, a2: 0.2,
+      tw: 0, bend: -s * 0.05, k: -0.7, ruf: 0.02, fr: 8, ph: 0, wu: 1.2, wp: 0.6, dz: 0.03 * L, r0: 0.05 },
+      (u, v) => {
+        let c = mix3(pal.lipBase, mix3(pal.lip, [1, 1, 1], 0.55), smooth(0.35, 0.95, u));
+        const st = Math.pow(Math.abs(Math.sin(v * Math.PI * 3.5 + u * 3)), 10);
+        return mix3(c, pal.spot, 0.8 * st * (1 - smooth(0.45, 0.85, u)));
+      }, 1300, 60, pal.hair, 0.03);
+  // ตุ่มเหลืองกลางดอก
+  for (let i = 0; i < 600; i++) {
+    const a = rnd(0, TAU), b = rnd(-1, 1), r = Math.sqrt(1 - b * b);
+    const p = [Math.cos(a) * r * 0.06 * L, -0.07 * L + b * 0.04 * L, 0.1 * L + Math.sin(a) * r * 0.04 * L];
+    let c = mix3([1, 0.78, 0.15], [1, 0.55, 0.1], rand()); if (rand() < 0.2) c = pal.spot;
+    put(PTS, fr.pt(p), c.map(x => x * rnd(0.8, 1.1)), [0, 0, 0], rand(), 0, ORD + 0.01);
+  }
+  // เส้าเกสร
+  for (let i = 0; i < 900; i++) {
+    const t = rand(), a = rnd(0, TAU), rr = 0.045 * L * (1 - 0.3 * t);
+    const p = [Math.cos(a) * rr, 0.03 * L - 0.06 * L * t + Math.sin(a) * rr, 0.02 * L + 0.2 * L * t];
+    const c = t > 0.88 ? [1, 0.96, 0.75] : pal.col;
+    const sh = 0.55 + 0.6 * Math.max(0, Math.sin(a) * 0.6 + 0.5);
+    put(PTS, fr.pt(p), c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0, ORD + 0.015);
+  }
+  // หนวดคู่ปลายปาก
+  const tip = petalSurface(midO).pos(1, 0);
+  for (const s of [-1, 1]) for (let i = 0; i < 260; i++) {
+    const t = rand();
+    const p = [tip[0] + s * 0.1 * L * Math.sin(t * 1.8), tip[1] - 0.07 * L * Math.sin(t * 2.4), tip[2] + 0.04 * L * t];
+    put(PTS, fr.pt(p), mix3(pal.lip, pal.lipBase, 0.25), [0, 0, 0], rand(), 0, ORD + 0.03);
+  }
+}
+
+function addOrchidBud(center, axis, L, pal, ord) {
+  const fr = frame(center, axis);
+  for (let i = 0; i < 1800; i++) {
+    const s = rand(), th = rnd(0, TAU), rib = Math.cos(3 * th);
+    const rad = 0.42 * L * Math.pow(Math.sin(Math.PI * s), 0.7) * (1 + 0.06 * rib);
+    const p = fr.pt([rad * Math.cos(th), rad * Math.sin(th), s * L]);
+    const n = fr.dir(norm([Math.cos(th), Math.sin(th), 0.6 - 1.2 * s]));
+    let c = mix3([0.40, 0.58, 0.22], mix3(pal.base, [0.62, 0.72, 0.38], 0.35), smooth(0.15, 0.85, s));
+    if (rib < -0.85) c = mix3(c, [0.3, 0.42, 0.15], 0.5);
+    const sh = (0.4 + 0.75 * Math.max(0, dot(n, LIGHT))) * rnd(0.85, 1.15);
+    put(PTS, p, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0, ord + 0.02 * s);
+    if (i % 14 === 0) surf.push(p);
+    if (i % 30 === 0) {
+      const d = fr.dir(norm([Math.cos(th), Math.sin(th), rnd(-.3, .5)])).map(x => x * L * rnd(0.08, 0.16)), seed = rand();
+      put(HAIR, p, pal.hair, d, seed, 0, ord); put(HAIR, p, [1, 1, 1], d, seed, 1, ord);
+    }
+  }
+}
+
+// ---------- ก้าน/ราก (ท่อโค้ง) ----------
+const cubic = (a, b, c, d) => t => { const m = 1 - t; return [0, 1, 2].map(k => m * m * m * a[k] + 3 * m * m * t * b[k] + 3 * m * t * t * c[k] + t * t * t * d[k]); };
+function addTube(fn, rad, n, col, o0, o1) {
+  n = n * DENS | 0;
+  for (let i = 0; i < n; i++) {
+    const t = rand(), p = fn(t), T = norm(sub(fn(Math.min(1, t + 0.003)), fn(Math.max(0, t - 0.003))));
+    let A = cross(T, [0, 0, 1]); if (Math.hypot(...A) < 1e-3) A = [1, 0, 0]; A = norm(A);
+    const B2 = cross(T, A), th = rnd(0, TAU);
+    const nn = [0, 1, 2].map(k => A[k] * Math.cos(th) + B2[k] * Math.sin(th));
+    const P = [0, 1, 2].map(k => p[k] + nn[k] * rad);
+    const sh = (0.35 + 0.75 * Math.max(0, dot(nn, LIGHT))) * rnd(0.8, 1.15);
+    put(PTS, P, col(t).map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0, o0 + (o1 - o0) * t);
+    if (i % 40 === 0) surf.push(P);
+  }
+}
+
+function addLeaf(origin, az, L, ord) {
+  ORD = ord;
+  const fr = frame(origin, [0, 1, 0]);
+  addPart(fr, { L, W: L * 0.3, az, phi0: rnd(1.15, 1.3), a1: rnd(0.4, 0.6), a2: rnd(0.2, 0.4), tw: rnd(-.3, .3),
+    bend: rnd(-.08, .08), k: 0.35, ruf: 0.03, fr: 6, ph: rnd(0, TAU), wu: 0.9, wp: 0.4, r0: 0.02 },
+    (u, v, front) => {
+      let c = mix3([0.10, 0.30, 0.10], [0.30, 0.55, 0.20], 0.3 + 0.5 * rand() * u);
+      if (Math.abs(v) < 0.05) c = mix3(c, [0.4, 0.62, 0.25], 0.5);
+      return front ? c : mix3(c, [0.35, 0.25, 0.3], 0.35);
+    }, 6500, 90, [0.55, 0.7, 0.4], 0.08);
+}
+
+// ---------- ช่อดอกบนก้านโค้ง ----------
+function spray(curve, pal, o) {
+  const N = 300, P = [], acc = [0];
+  for (let i = 0; i <= N; i++) P.push(curve(i / N));
+  for (let i = 1; i <= N; i++) acc.push(acc[i - 1] + Math.hypot(...sub(P[i], P[i - 1])));
+  const len = acc[N], tAt = s => { s = Math.max(s, 0.3 * len); let i = 0; while (i < N && acc[i] < s) i++; return i / N; };
+  const ordAt = t => o.o0 + (o.o1 - o.o0) * t;
+  addTube(curve, 0.022, 7500, t => mix3([0.22, 0.38, 0.14], [0.40, 0.30, 0.26], 0.25 + 0.45 * t), o.o0, o.o1);
+
+  const sizes = []; let L = o.L0; for (let k = 0; k < o.n; k++) { sizes.push(L); L *= o.shrink; }
+  let s = len - 0.42 - sizes.slice(1).reduce((a, b) => a + b * o.gap, 0);
+  let side = 1;
+  sizes.forEach((L, k) => {
+    const t = tAt(s), Q = curve(t), od = ordAt(t);
+    const T = norm(sub(curve(Math.min(1, t + 0.01)), curve(Math.max(0, t - 0.01))));
+    let nx = T[1], ny = -T[0]; if (ny > 0) { nx = -nx; ny = -ny; }
+    if (Math.abs(T[1]) > 0.8) { nx = side; ny = -0.35; }
+    const nl = Math.hypot(nx, ny); nx /= nl; ny /= nl;
+    const c = [Q[0] + nx * 0.68 * L, Q[1] + ny * 0.68 * L, Q[2] + 0.2];
+    addTube(cubic(Q, [Q[0], Q[1] - 0.25 * L, Q[2] + 0.04], [c[0], c[1] + 0.25 * L, c[2] - 0.1], [c[0], c[1], c[2] - 0.05]),
+      0.011, 700, () => [0.3, 0.42, 0.18], od, od + 0.02);
+    addOrchid(c, norm([o.dir * 0.3 + rnd(-.3, .3), rnd(-.2, .08), 1]), L, pal, od + 0.02, side * rnd(0.04, 0.22));
+    s += (sizes[k + 1] || 0) * o.gap; side = -side;
+  });
+  [0.16, 0.12, 0.09].forEach((bl, k) => {               // ดอกตูมที่ปลายก้าน
+    const t = tAt(len - 0.36 + k * 0.15), Q = curve(Math.min(t, 1));
+    addOrchidBud([Q[0], Q[1] - 0.03, Q[2] + 0.03], norm([o.dir * 0.7, -0.5, 0.5]), bl, pal, ordAt(t) + 0.01);
+  });
+}
+
+function buildScene() {
+  const root = [0.02, -1.9, -0.1];
+  // ใบหนาแผ่ซ้าย-ขวา
+  addLeaf([0.02, -1.95, -0.05], 0.0, 1.25, 0.0);
+  addLeaf([0.0, -1.9, -0.1], Math.PI, 1.2, 0.01);
+  addLeaf([0.0, -1.85, -0.18], 0.4, 1.0, 0.03);
+  addLeaf([0.0, -1.84, -0.18], Math.PI - 0.4, 0.95, 0.03);
+  addLeaf([0.0, -1.97, 0.05], -0.5, 1.05, 0.02);
+  addLeaf([0.0, -1.97, 0.05], -Math.PI + 0.5, 1.0, 0.02);
+  // รากอากาศสีเงิน
+  [[-0.6, -2.4, 0.3], [0.5, -2.45, 0.35], [-0.2, -2.5, 0.4], [0.9, -2.2, 0.1]].forEach(e => {
+    addTube(cubic(root, [root[0] + e[0] * 0.3, root[1] - 0.2, 0.2], [e[0] * 0.8, e[1] + 0.25, e[2]], e), 0.024, 1500,
+      t => mix3([0.62, 0.68, 0.58], [0.35, 0.6, 0.25], smooth(0.85, 1, t)), 0.0, 0.05);
+  });
+  // 5 ก้าน
+  spray(cubic([-0.12, -1.9, -0.1], [-0.45, 0.1, -0.05], [-1.05, 1.25, 0.1], [-2.0, 0.7, 0.3]), PAL.pink,
+    { L0: 0.42, shrink: 0.94, n: 4, gap: 1.55, dir: -1, o0: 0.06, o1: 0.8 });
+  spray(cubic([-0.06, -1.9, -0.35], [-0.12, 0.8, -0.4], [-0.55, 2.35, -0.45], [-1.65, 2.05, -0.4]), PAL.white,
+    { L0: 0.43, shrink: 0.94, n: 4, gap: 1.55, dir: -1, o0: 0.08, o1: 0.9 });
+  spray(cubic([0.0, -1.9, -0.2], [0.05, 1.1, -0.25], [0.15, 2.65, -0.15], [0.85, 2.45, -0.05]), PAL.pink,
+    { L0: 0.46, shrink: 0.94, n: 4, gap: 1.55, dir: 0.4, o0: 0.06, o1: 0.92 });
+  spray(cubic([0.06, -1.9, -0.15], [0.2, 0.5, -0.1], [0.75, 2.1, -0.05], [1.7, 1.75, 0.05]), PAL.white,
+    { L0: 0.43, shrink: 0.94, n: 4, gap: 1.55, dir: 1, o0: 0.08, o1: 0.88 });
+  spray(cubic([0.12, -1.9, -0.1], [0.45, 0.0, 0.0], [1.05, 1.15, 0.15], [2.0, 0.6, 0.3]), PAL.blush,
+    { L0: 0.42, shrink: 0.94, n: 4, gap: 1.55, dir: 1, o0: 0.06, o1: 0.8 });
+
+  // เส้นเทาโยงด้านหลัง (เหมือนเส้นสแกนในคลิป)
+  const bins = new Map(), bh = 0.022;
+  surf.forEach((p, i) => { const k = Math.floor(p[1] / bh); if (!bins.has(k)) bins.set(k, []); bins.get(k).push(i); });
+  let made = 0, guard = 0;
+  while (made < 6500 && guard++ < 300000) {
+    const a = surf[rand() * surf.length | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + (rand() * 3 | 0) - 1); if (!row) continue;
+    const b = surf[row[rand() * row.length | 0]], dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.25 || dx > 1.3) continue;
+    const z = Math.min(a[2], b[2]) - rnd(0.2, 0.5), g = rnd(0.3, 0.9), col = [g, g * 0.95, g * 0.97];
+    const od = clamp(((a[1] + b[1]) / 2 + 2.6) / 5.3) * 0.85, cs = rand();
+    put(CONN, [a[0], a[1], z], col, [0, 0, 0], cs, 0, od);
+    put(CONN, [b[0], b[1], z], col, [0, 0, 0], cs, 0, od);
+    made++;
+  }
+}
+buildScene();
+
+/* ---------------- WebGL ---------------- */
+const VS = `
+attribute vec3 aPos, aCol, aVec, aSF;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair, uDraw, uKind, uSweep;
+varying vec4 vC;
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+void main(){
+  float s = aSF.x, tip = aSF.y, ord = aSF.z;
+  // ค่อยๆ วาด: เส้นเทานำ -> จุดสี -> ขนขาว
+  float appear = ord * uSweep;
+  if (uKind == 0.0) appear += 0.6 + s * 1.2;
+  if (uKind == 1.0) appear -= 0.4;
+  if (uKind == 2.0) appear += 1.6 + s * 1.2;
+  float g = clamp((uDraw - appear) / 0.8, 0.0, 1.0);
+  if (g <= 0.0) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); gl_PointSize = 0.0; vC = vec4(0.0); return; }
+  vec3 p = aPos;
+  p += 0.04 * flow(p, uT);
+  p += 0.01 * flow(p*3.7 + 4.0, uT*1.9);
+  p += 0.003 * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));
+  vec3 hv = aVec * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+  hv += length(aVec) * 0.4 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+  p += tip * hv * g;
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, (q.y - 0.05)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_PointSize = uPs * 6.0 / w * (0.3 + 0.7 * g);
+  vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip) * g);
+}`;
+const FS = `precision mediump float; varying vec4 vC; void main(){ gl_FragColor = vC; }`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair', 'uDraw', 'uKind', 'uSweep']) U[n] = gl.getUniformLocation(prog, n);
+
+const STRIDE = 12;
+function buf(arr) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW); return { b, n: arr.length / STRIDE }; }
+const B = { pts: buf(PTS), hair: buf(HAIR), conn: buf(CONN) };
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = STRIDE * 4;
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF); gl.vertexAttribPointer(loc.aSF, 3, gl.FLOAT, false, S, 36);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+// ---- ลากเพื่อหมุน (มีแรงเฉื่อย) ----
+let yaw = 0, pitch = 0, vYaw = 0, vPitch = 0, dragging = false, moved = 0, lx = 0, ly = 0, lastTap = 0;
+cv.addEventListener('pointerdown', e => {
+  dragging = true; moved = 0; lx = e.clientX; ly = e.clientY; vYaw = vPitch = 0;
+  cv.setPointerCapture(e.pointerId);
+});
+cv.addEventListener('pointermove', e => {
+  if (!dragging) return;
+  const dx = e.clientX - lx, dy = e.clientY - ly; lx = e.clientX; ly = e.clientY;
+  moved += Math.abs(dx) + Math.abs(dy);
+  vYaw = dx * 0.008; vPitch = dy * 0.005;
+  yaw += vYaw; pitch = clamp(pitch + vPitch, -0.9, 0.9);
+});
+const endDrag = () => {
+  if (!dragging) return; dragging = false;
+  if (moved < 8) {                                  // แตะ (ไม่ได้ลาก)
+    const now = performance.now();
+    if (now - lastTap < 350) { drawT = 0; lastTap = 0; } else lastTap = now;
+    vYaw = vPitch = 0;
+  }
+};
+cv.addEventListener('pointerup', endDrag); cv.addEventListener('pointercancel', endDrag);
+setTimeout(() => document.getElementById('hint').style.opacity = 0, 6000);
+let paused = false, t = 0, drawT = 0, last = performance.now();
+addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) { t += dt; drawT += dt; }
+  if (!dragging) { yaw += vYaw; vYaw *= 0.95; pitch = clamp(pitch + vPitch, -0.9, 0.9); vPitch *= 0.9; }
+  const ay = yaw + Math.sin(t * 0.23) * 0.06, ax = pitch + Math.sin(t * 0.17 + 1) * 0.03;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+  gl.depthMask(true);
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.8, 6 * asp / 2.4));
+  gl.uniform1f(U.uPs, Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+  gl.uniform1f(U.uDraw, drawT); gl.uniform1f(U.uSweep, SWEEP);
+
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  gl.uniform1f(U.uKind, 0); bind(B.pts); gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 0.2 * Math.pow(Math.max(0, Math.cos(ay)), 6));   // เส้นเทาจางลงเมื่อหมุนไปด้านข้าง
+  gl.uniform1f(U.uKind, 1); bind(B.conn); gl.drawArrays(gl.LINES, 0, B.conn.n);
+  gl.uniform1f(U.uAlpha, 0.7); gl.uniform1f(U.uBias, 0.004);
+  gl.uniform1f(U.uKind, 2); bind(B.hair); gl.drawArrays(gl.LINES, 0, B.hair.n);
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
